@@ -60,12 +60,14 @@ def scenario(extra_args):
             if "--min-us" in extra_args:
                 assert rows == [], rows  # One-hour minimum excludes this tiny workload.
             else:
-                assert len(failures) == 3, rows
+                assert len(failures) == 3, (rows, diagnostic.decode(errors="replace"))
                 assert all(row["error"] == "ENOENT" and row["result"] == -2 for row in failures)
                 assert len(successes) == (0 if "--failed" in extra_args else 3), rows
                 assert all(row["result"] >= 0 and row["errno"] == 0 for row in successes)
                 assert all(row["duration_us"] > 0 for row in rows)
-            print(f"PASS real-kernel smoke test: {extra_args or ['default']}")
+            print(f"PASS real-kernel smoke test: {extra_args or ['default']}", flush=True)
+            if rows:
+                print("Captured kernel event: " + json.dumps(rows[0]), flush=True)
         finally:
             for process in [tracer, child]:
                 if process is not None and process.poll() is None:

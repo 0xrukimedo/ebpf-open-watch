@@ -6,14 +6,14 @@ jobs:
   unit:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Unit tests
         run: /usr/bin/python3 -m unittest discover -s tests -v
   kernel-smoke:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install BCC and matching kernel headers
         run: |
           sudo apt-get update
