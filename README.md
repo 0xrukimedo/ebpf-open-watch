@@ -1,46 +1,101 @@
 # eBPF Open Watch
 
-Learn eBPF by watching Linux processes open files. See **which process opened
-which path, whether it succeeded, and how long the syscall took**—without
-modifying the observed application.
+A simple file access tracer implemented using eBPF and Python. It captures `openat`
+system calls and displays the process, file path, return value and time taken by
+each call.
 
-This small, annotated demo uses eBPF C in the kernel and Python/BCC in userspace.
-It demonstrates tracepoints, a hash map shared across probes, kernel-side filters,
-and streaming events through a perf buffer. It is an educational starting point,
-not a production tracing agent.
+The program is designed to showcase how syscall tracepoints, BPF maps and perf
+buffers can be used to observe a running application without changing its code.
 
-## Quick start (Ubuntu 24.04 Linux)
+## Implementation
 
-Use a Linux machine or VM with BPF enabled, root access, and matching kernel
-headers. macOS cannot run this tracer directly; a Linux VM works. Start with a
-standard Ubuntu kernel that provides `syscalls:sys_enter_openat`,
-`syscalls:sys_exit_openat`, and `sched:sched_process_exit` tracepoints.
+The project consists of the following modules:
 
-```bash
+1. [open_watch.bpf.c](open_watch.bpf.c): The eBPF program. It attaches to syscall
+   entry and exit tracepoints, stores the state of each call in a BPF hash map and
+   sends completed events to userspace through a perf buffer.
+2. [open_watch.py](open_watch.py): The entry point to the tracer. It loads the BPF
+   program using BCC, configures the filters and displays events as text or JSON.
+3. [examples/workload.py](examples/workload.py): A sample application that opens
+   an existing file and attempts to open a missing file every second.
+4. [tests](tests): Unit tests for argument validation and event formatting, along
+   with an integration test that loads the actual BPF program on Linux.
+
+## How it works
+
+When a process calls `openat`, the entry probe reads its process ID, thread ID,
+filename and a monotonic timestamp. This information is stored in a BPF hash map
+using the combined process and thread ID as the key. Each thread has its own
+entry, so concurrent calls do not overwrite each other's state.
+
+The exit probe looks up the entry and calculates the elapsed time. The syscall
+return value is a file descriptor on success or a negative errno on failure.
+Events that match the configured filters are sent to Python through a perf
+buffer. The entry is then removed from the map, including when a filter suppresses
+an event. A separate probe removes unfinished entries when a thread exits.
+
+The PID, failure and latency filters run in the kernel. Python receives the
+matching events and formats the output. Stopping the tracer detaches the probes
+and releases the maps.
+
+## How to run the tracer
+
+This requires a Linux machine or VM with BPF enabled, root access and kernel
+headers matching the running kernel. The following steps use Ubuntu 24.04.
+macOS users will need a Linux VM.
+
+### Step 1
+
+Install BCC and the kernel headers:
+
+```sh
 sudo apt-get update
 sudo apt-get install -y python3-bpfcc bpfcc-tools linux-headers-$(uname -r)
+```
+
+Use `/usr/bin/python3` to load the BCC bindings installed by Ubuntu. The `bcc`
+package on PyPI is unrelated to this project.
+
+### Step 2
+
+Clone the repository:
+
+```sh
 git clone https://github.com/0xrukimedo/ebpf-open-watch.git
 cd ebpf-open-watch
-sudo /usr/bin/python3 open_watch.py --duration 10
 ```
 
-Use the system Python so it can find Ubuntu's BCC bindings. Do not install the
-unrelated `bcc` package from PyPI.
+### Step 3
 
-For a controlled demo, run this in terminal 1:
+Start the sample workload in one terminal:
 
-```bash
+```sh
 /usr/bin/python3 examples/workload.py
-# Prints a PID and generates file opens for 30 seconds.
 ```
 
-Run this in terminal 2, replacing `12345` with that PID:
+It prints its PID and generates successful and failed file opens for 30 seconds.
 
-```bash
+### Step 4
+
+Start the tracer in another terminal. Replace `12345` with the PID printed by the
+workload:
+
+```sh
 sudo /usr/bin/python3 open_watch.py --pid 12345 --duration 10
 ```
 
-Illustrative output (PIDs, file descriptors, paths, and timings will vary):
+To trace all processes for 10 seconds:
+
+```sh
+sudo /usr/bin/python3 open_watch.py --duration 10
+```
+
+Use `Ctrl+C` to stop a trace when no duration is specified.
+
+### Logs from the tracer
+
+The output would look something like this. The PID, paths, file descriptors and
+timings will depend on the workload:
 
 ```text
     PID     TID COMM               LATENCY_US RESULT       PATH
@@ -48,112 +103,95 @@ Illustrative output (PIDs, file descriptors, paths, and timings will vary):
   12345   12345 "python3"               7.310 ENOENT       "/tmp/ebpf-open-watch-abc/missing.txt"
 ```
 
-## Useful variations
+`LATENCY_US` is the time between syscall entry and exit in microseconds, including
+any time the thread spent waiting to be scheduled. `ENOENT` indicates that the
+requested file was not found.
 
-```bash
-# Failed file opens: useful for debugging missing configuration or permissions.
+## Filtering events
+
+Display only failed calls:
+
+```sh
 sudo /usr/bin/python3 open_watch.py --failed --duration 10
+```
 
-# Calls taking at least 100 microseconds; filtering happens in the kernel.
+Display calls from a process that take at least 100 microseconds:
+
+```sh
 sudo /usr/bin/python3 open_watch.py --pid 12345 --min-us 100
+```
 
-# Machine-readable events; readiness and loss diagnostics go to stderr.
+Write events as one JSON object per line:
+
+```sh
 sudo /usr/bin/python3 open_watch.py --json --duration 5 > events.jsonl
 ```
 
-Stop with Ctrl-C or `--duration`. Exiting detaches the probes and releases maps.
-`--pid` selects a process and its threads, not its child processes.
-
-## How the eBPF part works
-
-```mermaid
-flowchart LR
-    A[Application calls openat] --> B[Entry tracepoint]
-    B --> C[Hash map: thread key → start time and filename]
-    C --> D[Exit tracepoint: calculate duration and read result]
-    D --> E[Apply failure and latency filters]
-    E --> F[Perf buffer]
-    F --> G[Python: table or JSON]
-```
-
-1. **Entry:** `bpf_get_current_pid_tgid()` identifies the process and thread.
-   The probe captures a monotonic timestamp, command, and filename.
-2. **State:** a bounded BPF hash map stores the event under the combined
-   process/thread key. Concurrent threads cannot overwrite each other's state,
-   and CPU migration between entry and exit is supported.
-3. **Exit:** the matching probe reads the syscall return value and computes
-   elapsed nanoseconds. A negative return is `-errno`; a nonnegative return
-   is an open file descriptor.
-4. **Delivery:** events passing the filters travel through a per-CPU perf
-   buffer to Python. Map state is deleted even when output is filtered out.
-   A thread-exit probe also removes unfinished state.
-
-Read [open_watch.bpf.c](open_watch.bpf.c) for the kernel program and
-[open_watch.py](open_watch.py) for the loader, CLI, and output handling.
-The upstream [BCC reference guide](https://github.com/iovisor/bcc/blob/master/docs/reference_guide.md)
-documents tracepoints, hash maps, helpers, and perf-buffer APIs; the
-[BCC installation guide](https://github.com/iovisor/bcc/blob/master/INSTALL.md)
-covers other distributions.
-
-## Event fields and limits
-
-| Field | Meaning |
-| --- | --- |
-| `timestamp_ns` | Monotonic kernel timestamp at syscall entry; not wall-clock time |
-| `pid`, `tid` | Kernel process ID and thread ID in the host PID namespace |
-| `comm` | Kernel task name, up to 15 bytes; not a full command line |
-| `path` | Filename argument captured at entry, at most 255 bytes |
-| `duration_us` | Entry-to-exit syscall latency in microseconds, including scheduling delays |
-| `result` | File descriptor on success, negative errno on failure |
-| `errno`, `error` | Positive errno and symbolic name, or zero and null on success |
-| `path_error` | Negative helper error if the filename could not be read |
-| `path_may_be_truncated` | True when the filename filled the capture buffer |
-
-Only **`openat`** is traced. Calls through `open`, `openat2`, or io_uring are
-outside this demo. Paths are raw user arguments, not resolved absolute paths;
-relative paths depend on the caller's working directory or `dirfd`. Invalid
-UTF-8 is replaced for display. A filename read error does not hide the syscall.
-At a full buffer length, an exact-fit path and a truncated path look the same.
-
-Tracing starts after attachment; an already-running syscall may have no matching
-entry. The map holds at most 16,384 outstanding calls. Busy systems can lose
-events; lost perf events and map/read/submission errors are reported on stderr.
-Perf loss and submission failures can describe the same loss and must not be
-summed. Events arrive through per-CPU buffers and are not globally time-ordered.
-
-The tracer observes file names across processes when no PID filter is supplied;
-use a PID filter when you want a narrow demo. It does not capture file contents.
+JSON events include the kernel timestamp, PID, thread ID, command, path, latency,
+return value and errno. `path_error` reports a failure to read the filename, and
+`path_may_be_truncated` marks a filename that filled the capture buffer.
+Readiness messages and event loss counters are written to stderr.
 
 ## Tests
 
-Portable tests need only Python's standard library:
+Run the unit tests using Python's standard library:
 
-```bash
+```sh
 python3 -m unittest discover -s tests -v
 ```
 
-The real-kernel smoke test requires Linux, root, BCC, and kernel headers:
+Run the integration test on Linux with BCC installed:
 
-```bash
+```sh
 sudo /usr/bin/python3 tests/smoke_linux.py
 ```
 
-It attaches the actual BPF program, releases a controlled workload, and verifies
-successful and failed opens, PID selection, failure filtering, and a latency
-threshold. GitHub Actions runs both test suites on Ubuntu 24.04.
+The integration test starts a controlled workload after attaching the probes. It
+checks successful and failed opens, PID selection, failure filtering and the
+latency threshold against events from the running kernel.
+
+The [CI workflow](.github/workflows/ci.yml) runs both test suites on Ubuntu 24.04
+for pushes and pull requests. It can also be started manually from GitHub Actions.
+
+## Current limitations
+
+1. Only `openat` is traced. Calls through `open`, `openat2` or io_uring are not
+   captured by these probes.
+2. The PID filter includes the selected process and its threads. It does not
+   include child processes. IDs are reported in the host PID namespace.
+3. Paths are captured as supplied by the application. Relative paths depend on
+   its working directory or directory file descriptor. File contents are not
+   captured.
+4. Filenames are limited to 255 bytes and command names to 15 bytes. A filename
+   that fills the buffer may be truncated or an exact fit. Invalid UTF8 is
+   replaced when displayed, and unreadable filenames are reported separately.
+5. The map holds up to 16,384 outstanding calls. Busy systems can lose events.
+   Perf loss and submission failure counters may describe the same lost event
+   and should not be added together.
+6. Events from different CPU buffers may arrive out of order. `timestamp_ns` is
+   a monotonic timestamp, not a wall clock timestamp. Calls already in progress
+   when tracing starts may have no matching entry.
 
 ## Troubleshooting
 
-- **`No module named bcc`:** install `python3-bpfcc` and run `/usr/bin/python3`.
-- **Missing headers / compilation failure:** install headers matching `uname -r`;
-  custom and minimal container kernels may need a different Linux host.
-- **Tracepoint not found:** check `/sys/kernel/tracing/events/syscalls/`. If
-  tracefs is not mounted, run `sudo mount -t tracefs tracefs /sys/kernel/tracing`.
-  The host kernel needs syscall tracing support.
-- **Operation not permitted:** run as root on a BPF-enabled Linux host. Container
-  restrictions or kernel lockdown may still prevent loading probes.
-- **No events:** confirm the selected PID is alive and making `openat` calls;
-  try the included workload without `--min-us` or `--failed` first.
+If Python cannot import BCC, install `python3-bpfcc` and use `/usr/bin/python3`.
+Compilation errors may indicate missing headers for the running kernel.
+
+The kernel needs the `sys_enter_openat` and `sys_exit_openat` syscall tracepoints,
+plus `sched_process_exit`. Check `/sys/kernel/tracing/events/`. If tracefs is not
+mounted, mount it using:
+
+```sh
+sudo mount -t tracefs tracefs /sys/kernel/tracing
+```
+
+Loading BPF programs may still be restricted by container permissions or kernel
+lockdown. Use a Linux host that permits BPF tracing. If the tracer runs but prints
+no events, check that the PID is alive and try the sample workload without
+additional filters.
+
+For more information, see the [BCC reference guide](https://github.com/iovisor/bcc/blob/master/docs/reference_guide.md)
+and [installation instructions](https://github.com/iovisor/bcc/blob/master/INSTALL.md).
 
 ## License
 
