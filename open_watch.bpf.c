@@ -55,10 +55,12 @@ TRACEPOINT_PROBE(syscalls, sys_exit_openat) {
     if (!event)
         return 0;
 
-    event->duration_ns = bpf_ktime_get_ns() - event->timestamp_ns;
-    event->result = args->ret;
-    if (event->duration_ns >= MIN_DURATION_NS &&
-        (!FAILED_ONLY || event->result < 0)) {
+    // Keep the tracepoint return explicitly signed before testing errno values.
+    s64 result = (s64)args->ret;
+    u64 duration = bpf_ktime_get_ns() - event->timestamp_ns;
+    event->duration_ns = duration;
+    event->result = result;
+    if (duration >= MIN_DURATION_NS && (!FAILED_ONLY || result < 0)) {
         if (events.perf_submit(args, event, sizeof(*event)) < 0)
             count_stat(2);
     }
