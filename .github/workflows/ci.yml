@@ -1,0 +1,25 @@
+name: Tests
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unit tests
+        run: /usr/bin/python3 -m unittest discover -s tests -v
+  kernel-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install BCC and matching kernel headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-bpfcc bpfcc-tools linux-headers-$(uname -r)
+          if ! mountpoint -q /sys/kernel/tracing; then
+            sudo mount -t tracefs tracefs /sys/kernel/tracing
+          fi
+      - name: Verify real kernel events and filters
+        run: sudo /usr/bin/python3 tests/smoke_linux.py
